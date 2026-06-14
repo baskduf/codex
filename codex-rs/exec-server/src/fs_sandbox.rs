@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_protocol::models::PermissionProfile;
@@ -30,6 +31,7 @@ use crate::rpc::internal_error;
 use crate::rpc::invalid_request;
 
 const FS_HELPER_ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "TMP", "TEMP"];
+const FS_SANDBOX_HELPER_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(debug_assertions)]
 const FS_HELPER_BAZEL_BWRAP_ENV_ALLOWLIST: &[&str] = &[
     "CARGO_BIN_EXE_bwrap",
@@ -273,6 +275,27 @@ async fn run_command(
     command: SandboxExecRequest,
     request_json: Vec<u8>,
 ) -> Result<FsHelperPayload, JSONRPCErrorError> {
+    run_command_with_timeout(command, request_json, FS_SANDBOX_HELPER_TIMEOUT).await
+}
+
+async fn run_command_with_timeout(
+    command: SandboxExecRequest,
+    request_json: Vec<u8>,
+    timeout: Duration,
+) -> Result<FsHelperPayload, JSONRPCErrorError> {
+    match tokio::time::timeout(timeout, run_command_inner(command, request_json)).await {
+        Ok(result) => result,
+        Err(_) => Err(internal_error(format!(
+            "fs sandbox helper timed out after {} milliseconds",
+            timeout.as_millis()
+        ))),
+    }
+}
+
+async fn run_command_inner(
+    command: SandboxExecRequest,
+    request_json: Vec<u8>,
+) -> Result<FsHelperPayload, JSONRPCErrorError> {
     let mut child = spawn_command(command)?;
     let mut stdin = child
         .stdin
@@ -342,6 +365,8 @@ mod tests {
     use std::collections::HashMap;
     use std::ffi::OsString;
 
+    #[cfg(unix)]
+    use codex_protocol::config_types::WindowsSandboxLevel;
     use codex_protocol::models::PermissionProfile;
     use codex_protocol::permissions::FileSystemAccessMode;
     use codex_protocol::permissions::FileSystemPath;
@@ -349,6 +374,10 @@ mod tests {
     use codex_protocol::permissions::FileSystemSandboxPolicy;
     use codex_protocol::permissions::FileSystemSpecialPath;
     use codex_protocol::permissions::NetworkSandboxPolicy;
+    #[cfg(unix)]
+    use codex_sandboxing::SandboxExecRequest;
+    #[cfg(unix)]
+    use codex_sandboxing::SandboxType;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use codex_utils_path_uri::PathUri;
     use pretty_assertions::assert_eq;
@@ -362,6 +391,8 @@ mod tests {
     use super::helper_env_from_vars;
     use super::helper_env_key_is_allowed;
     use super::helper_read_roots;
+    #[cfg(unix)]
+    use super::run_command_with_timeout;
     use super::sandbox_cwd;
 
     #[test]
@@ -547,6 +578,40 @@ mod tests {
                 uri: cwd,
                 native: native_cwd
             }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_times_out_hung_helper() {
+        let cwd = AbsolutePathBuf::current_dir().expect("cwd");
+        let request = SandboxExecRequest {
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "while true; do :; done".to_string(),
+            ],
+            cwd: cwd.clone(),
+            sandbox_policy_cwd: cwd,
+            env: HashMap::new(),
+            network: None,
+            sandbox: SandboxType::None,
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
+            windows_sandbox_private_desktop: false,
+            permission_profile: PermissionProfile::Disabled,
+            file_system_sandbox_policy: FileSystemSandboxPolicy::unrestricted(),
+            network_sandbox_policy: NetworkSandboxPolicy::Enabled,
+            arg0: None,
+        };
+
+        let error =
+            run_command_with_timeout(request, Vec::new(), std::time::Duration::from_millis(10))
+                .await
+                .expect_err("hung helper should time out");
+
+        assert_eq!(
+            error.message,
+            "fs sandbox helper timed out after 10 milliseconds"
         );
     }
 
